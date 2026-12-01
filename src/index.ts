@@ -1,10 +1,20 @@
-import { buildMatchQuery, extensionOf, flacSeconds, isFlac, parseArtist, parseTitle, publicDuration } from "./tracks";
+import {
+  buildSearchQueries,
+  extensionOf,
+  isFlac,
+  isHiRes,
+  parseArtist,
+  parseFlacInfo,
+  parseTitle,
+  publicDuration,
+  type FlacInfo,
+} from "./tracks";
 import type { Env } from "./types";
 
 const MANIFEST = {
   id: "torbox",
   name: "TorBox",
-  version: "1.1.0",
+  version: "1.2.0",
   resources: ["search", "stream"],
 };
 
@@ -53,12 +63,18 @@ export default {
 /** Two subrequests per row, against a 50-per-invocation ceiling. */
 const FILL_PER_TICK = 20;
 
+type ProbeResult =
+  | { kind: "ok"; info: FlacInfo }
+  | { kind: "permanent" }
+  | { kind: "transient" };
+
 /**
- * Fills `duration` for rows the indexer inserted without one.
+ * Fills `duration`, `sample_rate`, and `bit_depth` for rows inserted without them.
  *
- * A row the prober cannot reach is marked -1 rather than left null: null means
- * "not asked yet", and leaving it null would spend this tick's whole budget on
- * the same unreachable files forever.
+ * Permanent failures (missing file, non-FLAC bytes) mark `duration = -1` so the
+ * cron stops spending its tick budget on the same unreachable files forever.
+ * Transient failures (429, 5xx, network errors) stop the tick immediately without
+ * marking `-1`, flushing any earlier successful probes.
  */
 async function fillDurations(env: Env): Promise<void> {
   if (!env.TORBOX_KEY) return;
@@ -72,17 +88,25 @@ async function fillDurations(env: Env): Promise<void> {
 
   const updates: D1PreparedStatement[] = [];
   for (const row of results) {
-    let seconds: number | null = null;
-    try {
-      seconds = await probeDuration(env, row.torrent_id, row.file_id);
-    } catch (err) {
-      console.error("duration probe failed:", err instanceof Error ? err.message : err);
+    const probed = await probeFlac(env, row.torrent_id, row.file_id);
+    if (probed.kind === "transient") {
+      console.error("duration probe paused on transient error");
+      break;
     }
-    updates.push(
-      env.DB.prepare("UPDATE tracks SET duration = ?1 WHERE id = ?2").bind(seconds ?? -1, row.id),
-    );
+    if (probed.kind === "ok") {
+      updates.push(
+        env.DB.prepare(
+          "UPDATE tracks SET duration = ?1, sample_rate = ?2, bit_depth = ?3 WHERE id = ?4",
+        ).bind(probed.info.seconds, probed.info.sampleRate, probed.info.bitDepth, row.id),
+      );
+    } else {
+      updates.push(
+        env.DB.prepare("UPDATE tracks SET duration = -1 WHERE id = ?1").bind(row.id),
+      );
+    }
   }
 
+  if (updates.length === 0) return;
   try {
     await env.DB.batch(updates);
   } catch (err) {
@@ -90,50 +114,85 @@ async function fillDurations(env: Env): Promise<void> {
   }
 }
 
-/** Seconds of audio in one file, or null when it cannot be read. */
-async function probeDuration(env: Env, torrentId: number, fileId: number): Promise<number | null> {
+/** Reads STREAMINFO from one FLAC file, distinguishing permanent vs transient failures. */
+async function probeFlac(env: Env, torrentId: number, fileId: number): Promise<ProbeResult> {
   const api = new URL("https://api.torbox.app/v1/api/torrents/requestdl");
   api.searchParams.set("token", env.TORBOX_KEY);
   api.searchParams.set("torrent_id", String(torrentId));
   api.searchParams.set("file_id", String(fileId));
   api.searchParams.set("redirect", "false");
 
-  const res = await fetch(api, { headers: { Authorization: `Bearer ${env.TORBOX_KEY}` } });
-  if (!res.ok) return null;
-  const body = (await res.json()) as { success?: boolean; data?: unknown };
-  if (body.success !== true || typeof body.data !== "string") return null;
+  let body: { success?: boolean; data?: unknown };
+  try {
+    const res = await fetch(api, {
+      headers: { Authorization: `Bearer ${env.TORBOX_KEY}` },
+      redirect: "manual",
+    });
+    if (res.status === 429 || res.status >= 500 || (res.status >= 300 && res.status < 400)) {
+      return { kind: "transient" };
+    }
+    if (!res.ok) return { kind: "permanent" };
+    body = (await res.json()) as { success?: boolean; data?: unknown };
+  } catch (err) {
+    console.error("duration probe failed:", err instanceof Error ? err.message : err);
+    return { kind: "transient" };
+  }
+  if (body.success !== true || typeof body.data !== "string") return { kind: "permanent" };
 
-  const head = await fetch(body.data, {
-    headers: { Authorization: `Bearer ${env.TORBOX_KEY}`, Range: "bytes=0-8191" },
-  });
-  if (!head.ok) return null;
-  return flacSeconds(new Uint8Array(await head.arrayBuffer()));
+  try {
+    const head = await fetch(body.data, {
+      headers: { Authorization: `Bearer ${env.TORBOX_KEY}`, Range: "bytes=0-8191" },
+    });
+    if (head.status === 429 || head.status >= 500) return { kind: "transient" };
+    if (!head.ok) return { kind: "permanent" };
+    const info = parseFlacInfo(new Uint8Array(await head.arrayBuffer()));
+    return info ? { kind: "ok", info } : { kind: "permanent" };
+  } catch (err) {
+    console.error("duration probe failed:", err instanceof Error ? err.message : err);
+    return { kind: "transient" };
+  }
 }
 
 async function search(url: URL, env: Env): Promise<Response> {
-  const match = buildMatchQuery(url.searchParams.get("q") ?? "");
-  if (!match) return json({ tracks: [] });
+  const queries = buildSearchQueries(
+    url.searchParams.get("q") ?? "",
+    url.searchParams.get("title") ?? "",
+    url.searchParams.get("artist") ?? "",
+  );
+  if (queries.length === 0) return json({ tracks: [] });
+
+  const stmt = env.DB.prepare(
+    `SELECT t.torrent_id, t.file_id, t.title, t.artist, t.album, t.format, t.duration,
+            t.sample_rate, t.bit_depth
+       FROM tracks_fts f JOIN tracks t ON t.id = f.rowid
+      WHERE tracks_fts MATCH ?1
+      ORDER BY f.rank, COALESCE(t.bit_depth, 0) DESC, COALESCE(t.sample_rate, 0) DESC
+      LIMIT 10`,
+  );
 
   try {
-    const { results } = await env.DB.prepare(
-      `SELECT t.torrent_id, t.file_id, t.title, t.artist, t.album, t.format, t.duration
-         FROM tracks_fts f JOIN tracks t ON t.id = f.rowid
-        WHERE tracks_fts MATCH ?1
-        ORDER BY f.rank
-        LIMIT 10`,
-    )
-      .bind(match)
-      .all<Record<string, unknown>>();
+    let results: Record<string, unknown>[] = [];
+    for (const match of queries) {
+      const res = await stmt.bind(match).all<Record<string, unknown>>();
+      if (res.results && res.results.length > 0) {
+        results = res.results;
+        break;
+      }
+    }
 
     return json({
-      tracks: (results ?? []).map((r) => ({
-        id: `${r.torrent_id}:${r.file_id}`,
-        title: r.title,
-        artist: r.artist,
-        album: r.album ?? "",
-        format: r.format,
-        duration: publicDuration(r.duration as number | null),
-      })),
+      tracks: results.map((r) => {
+        const hiRes = isHiRes(r.sample_rate as number | null, r.bit_depth as number | null);
+        return {
+          id: `${r.torrent_id}:${r.file_id}`,
+          title: r.title,
+          artist: r.artist,
+          album: r.album ?? "",
+          format: r.format,
+          ...(hiRes ? { audioQuality: "HI_RES_LOSSLESS" } : {}),
+          duration: publicDuration(r.duration as number | null),
+        };
+      }),
     });
   } catch (err) {
     console.error("search failed:", err instanceof Error ? err.message : err);
@@ -181,6 +240,15 @@ async function stream(id: string, env: Env, ctx: ExecutionContext): Promise<Resp
       redirect: "manual",
     });
     if (res.status === 404) return notFound();
+    if (res.status === 429) {
+      const headers: Record<string, string> = { ...JSON_HEADERS };
+      const retryAfter = res.headers.get("Retry-After");
+      if (retryAfter) headers["Retry-After"] = retryAfter;
+      return new Response(JSON.stringify({ error: "torbox rate limited" }), {
+        status: 429,
+        headers,
+      });
+    }
     if (!res.ok) return json({ error: "torbox unavailable" }, 502);
     body = (await res.json()) as { success?: boolean; data?: unknown };
   } catch {
@@ -190,12 +258,21 @@ async function stream(id: string, env: Env, ctx: ExecutionContext): Promise<Resp
   if (body?.success !== true || typeof body?.data !== "string") return notFound();
 
   const row = await env.DB.prepare(
-    "SELECT format FROM tracks WHERE torrent_id = ?1 AND file_id = ?2",
+    "SELECT format, sample_rate, bit_depth FROM tracks WHERE torrent_id = ?1 AND file_id = ?2",
   )
     .bind(m[1], m[2])
-    .first<{ format: string }>();
+    .first<{ format: string; sample_rate: number | null; bit_depth: number | null }>();
 
-  const payload = JSON.stringify({ url: body.data, format: row?.format ?? "" });
+  const format = row?.format ?? "";
+  const answer: Record<string, unknown> = { url: body.data, format };
+  if (format === "flac") {
+    answer.codec = "flac";
+    answer.container = "flac";
+  }
+  if (row?.sample_rate && row.sample_rate > 0) answer.sampleRate = row.sample_rate;
+  if (row?.bit_depth && row.bit_depth > 0) answer.bitDepth = row.bit_depth;
+
+  const payload = JSON.stringify(answer);
 
   ctx.waitUntil(
     cache.put(
