@@ -7,9 +7,9 @@
  * A bad batch can only be 100 rows.
  *
  * Two hosts, two rules. TorBox's API allows 300/min per key (only ~240 is safe
- * in practice), so mints are serialised at 250 ms. The CDN has no such cap, so
- * header fetches run 8 at a time. Both carry timeouts: 8-wide `Promise.all`
- * means one dead socket otherwise blocks the whole batch forever.
+ * in practice), so mints are paced start-to-start at 250 ms and pause globally
+ * on any 429. Each minted link chains immediately into its 8 KB CDN range read.
+ * Both carry timeouts so one dead socket cannot block the batch forever.
  *
  * Usage: bun scripts/backfill.ts <rows.json> [from] [take]
  */
@@ -23,13 +23,14 @@ if (!KEY) throw new Error("TORBOX_KEY is not set");
 
 const BATCH = 100;
 const MINT_GAP_MS = 250;
-const FETCH_WIDTH = 8;
 const ROOT = join(import.meta.dir, "..");
 const TMP_DIR = join(tmpdir(), "bitchord-backfill");
 mkdirSync(TMP_DIR, { recursive: true });
 const CONFIG_ARGS = existsSync(join(ROOT, "wrangler.local.toml"))
   ? ["--config", "wrangler.local.toml"]
   : [];
+
+let pauseUntil = 0;
 
 type Row = { torrent_id: number; file_id: number };
 type Result = { row: Row; info: FlacInfo | null; why: string };
@@ -48,6 +49,8 @@ async function mint(row: Row): Promise<{ row: Row; link: string | null; why: str
   url.searchParams.set("redirect", "false");
 
   for (let attempt = 0; attempt < 6; attempt++) {
+    const wait = pauseUntil - Date.now();
+    if (wait > 0) await Bun.sleep(wait);
     let res: Response;
     try {
       res = await fetch(url, {
@@ -58,7 +61,9 @@ async function mint(row: Row): Promise<{ row: Row; link: string | null; why: str
       return { row, link: null, why: `mint threw: ${(e as Error).message}` };
     }
     if (res.status === 429) {
-      await Bun.sleep((Number(res.headers.get("retry-after") ?? 60) + 2) * 1000);
+      const waitMs = (Number(res.headers.get("retry-after") ?? 60) + 2) * 1000;
+      pauseUntil = Math.max(pauseUntil, Date.now() + waitMs);
+      await Bun.sleep(waitMs);
       continue;
     }
     if (!res.ok) return { row, link: null, why: `mint ${res.status}` };
@@ -110,16 +115,14 @@ for (let start = 0; start < rows.length; start += BATCH) {
   const slice = rows.slice(start, start + BATCH);
   const batch = start / BATCH;
 
-  const minted = [];
+  const inFlight: Promise<Result>[] = [];
   for (const row of slice) {
-    minted.push(await mint(row));
+    const wait = pauseUntil - Date.now();
+    if (wait > 0) await Bun.sleep(wait);
+    inFlight.push(mint(row).then(probeOf));
     await Bun.sleep(MINT_GAP_MS);
   }
-
-  const results: Result[] = [];
-  for (let i = 0; i < minted.length; i += FETCH_WIDTH) {
-    results.push(...(await Promise.all(minted.slice(i, i + FETCH_WIDTH).map(probeOf))));
-  }
+  const results = await Promise.all(inFlight);
 
   for (const r of results) {
     const key = r.why || "ok";
