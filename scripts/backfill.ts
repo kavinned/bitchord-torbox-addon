@@ -23,6 +23,7 @@ if (!KEY) throw new Error("TORBOX_KEY is not set");
 
 const BATCH = 100;
 const MINT_GAP_MS = 250;
+const FETCH_WIDTH = 8;
 const ROOT = join(import.meta.dir, "..");
 const TMP_DIR = join(tmpdir(), "bitchord-backfill");
 mkdirSync(TMP_DIR, { recursive: true });
@@ -115,14 +116,19 @@ for (let start = 0; start < rows.length; start += BATCH) {
   const slice = rows.slice(start, start + BATCH);
   const batch = start / BATCH;
 
-  const inFlight: Promise<Result>[] = [];
+  const mintJobs: Promise<{ row: Row; link: string | null; why: string }>[] = [];
   for (const row of slice) {
     const wait = pauseUntil - Date.now();
     if (wait > 0) await Bun.sleep(wait);
-    inFlight.push(mint(row).then(probeOf));
+    mintJobs.push(mint(row));
     await Bun.sleep(MINT_GAP_MS);
   }
-  const results = await Promise.all(inFlight);
+  const minted = await Promise.all(mintJobs);
+
+  const results: Result[] = [];
+  for (let i = 0; i < minted.length; i += FETCH_WIDTH) {
+    results.push(...(await Promise.all(minted.slice(i, i + FETCH_WIDTH).map(probeOf))));
+  }
 
   for (const r of results) {
     const key = r.why || "ok";
