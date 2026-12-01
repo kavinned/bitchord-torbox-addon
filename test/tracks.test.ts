@@ -1,5 +1,16 @@
 import { expect, test } from "bun:test";
-import { buildMatchQuery, extensionOf, flacSeconds, isFlac, parseArtist, parseTitle, publicDuration } from "../src/tracks";
+import {
+  buildMatchQuery,
+  buildSearchQueries,
+  extensionOf,
+  flacSeconds,
+  isFlac,
+  isHiRes,
+  parseArtist,
+  parseFlacInfo,
+  parseTitle,
+  publicDuration,
+} from "../src/tracks";
 
 /** Real bytes, captured from a file in the library. */
 const REAL_HEAD = new Uint8Array([
@@ -8,17 +19,18 @@ const REAL_HEAD = new Uint8Array([
   0x28, 0x48, 0x9b, 0xc0, 0xcb, 0x16, 0xe7, 0x04, 0x30, 0xd2,
 ]);
 
-/** A FLAC header as far as the duration goes: magic, STREAMINFO, two fields. */
-function flacHead(sampleRate: number, totalSamples: number): Uint8Array {
+/** A FLAC header as far as STREAMINFO goes: magic, block header, rate/channels/depth/samples. */
+function flacHead(sampleRate: number, totalSamples: number, bitDepth = 16): Uint8Array {
   const b = new Uint8Array(42);
   b.set([0x66, 0x4c, 0x61, 0x43], 0); // "fLaC"
   b.set([0x80, 0x00, 0x00, 0x22], 4); // STREAMINFO, 34 bytes, last block
+  const bpsMinus1 = (bitDepth - 1) & 0x1f;
   b[18] = (sampleRate >> 12) & 0xff;
   b[19] = (sampleRate >> 4) & 0xff;
-  // Low nibble of the rate, then channels-1 and bps-1 occupy what is left of
-  // byte 20; the 36-bit sample count starts in byte 21's low nibble.
-  b[20] = ((sampleRate & 0x0f) << 4) | 0x02;
-  b[21] = ((totalSamples / 2 ** 32) | 0) & 0x0f;
+  // Low nibble of the rate, channels-1 (stereo = 1 → 0x02), and MSB of bps-1;
+  // low 4 bits of bps-1 occupy byte 21's high nibble, 36-bit samples start at byte 21's low nibble.
+  b[20] = ((sampleRate & 0x0f) << 4) | 0x02 | ((bpsMinus1 >> 4) & 0x01);
+  b[21] = ((bpsMinus1 & 0x0f) << 4) | (((totalSamples / 2 ** 32) | 0) & 0x0f);
   b[22] = (totalSamples >> 24) & 0xff;
   b[23] = (totalSamples >> 16) & 0xff;
   b[24] = (totalSamples >> 8) & 0xff;
@@ -31,6 +43,30 @@ test("duration comes from the STREAMINFO header", () => {
   expect(flacSeconds(REAL_HEAD)).toBe(211);
   expect(flacSeconds(flacHead(44100, 7869792))).toBe(178);
   expect(flacSeconds(flacHead(48000, 14400000))).toBe(300);
+});
+
+test("parseFlacInfo reads duration, sample rate, and bit depth from STREAMINFO", () => {
+  expect(parseFlacInfo(REAL_HEAD)).toEqual({ seconds: 211, sampleRate: 44100, bitDepth: 16 });
+  expect(parseFlacInfo(flacHead(96000, 14400000, 24))).toEqual({
+    seconds: 150,
+    sampleRate: 96000,
+    bitDepth: 24,
+  });
+  expect(parseFlacInfo(flacHead(192000, 38400000, 24))).toEqual({
+    seconds: 200,
+    sampleRate: 192000,
+    bitDepth: 24,
+  });
+});
+
+test("isHiRes flags 24-bit or >48kHz audio only", () => {
+  expect(isHiRes(44100, 16)).toBe(false);
+  expect(isHiRes(48000, 16)).toBe(false);
+  expect(isHiRes(44100, 24)).toBe(true);
+  expect(isHiRes(96000, 16)).toBe(true);
+  expect(isHiRes(96000, 24)).toBe(true);
+  expect(isHiRes(null, null)).toBe(false);
+  expect(isHiRes(undefined, undefined)).toBe(false);
 });
 
 test("anything that is not a FLAC stream has no duration", () => {
@@ -86,4 +122,44 @@ test("punctuation splits tokens the same way the fts index does", () => {
 
 test("fts operators in input are inert", () => {
   expect(buildMatchQuery("NEAR( a * )")).toBe('"near"*');
+});
+
+test("buildSearchQueries puts column-scoped title+artist first, then q AND, then q OR", () => {
+  expect(buildSearchQueries("eleven ive", "ELEVEN", "IVE")).toEqual([
+    'title : ("eleven"*) AND artist : ("ive"*)',
+    '"eleven"* "ive"*',
+    '"eleven"* OR "ive"*',
+  ]);
+});
+
+test("buildSearchQueries strips bracketed packaging from title and ORs multi-artist credits", () => {
+  expect(
+    buildSearchQueries(
+      "paniyon sa atif",
+      'Paniyon Sa (From "Satyamev Jayate") [Official Video]',
+      "Atif Aslam, Tulsi Kumar",
+    ),
+  ).toEqual([
+    'title : ("paniyon"* "sa"*) AND artist : ("atif"* OR "aslam"* OR "tulsi"* OR "kumar"*)',
+    '"paniyon"* "sa"* "atif"*',
+    '"paniyon"* OR "sa"* OR "atif"*',
+  ]);
+});
+
+test("buildSearchQueries keeps tokens when the whole title is inside brackets", () => {
+  expect(buildSearchQueries("500 days", "(500)", "Artist")).toEqual([
+    'title : ("500"*) AND artist : ("artist"*)',
+    '"500"* "days"*',
+    '"500"* OR "days"*',
+  ]);
+});
+
+test("buildSearchQueries handles q-only searches and deduplicates single-token queries", () => {
+  expect(buildSearchQueries("ive eleven")).toEqual([
+    '"ive"* "eleven"*',
+    '"ive"* OR "eleven"*',
+  ]);
+  expect(buildSearchQueries("eleven")).toEqual(['"eleven"*']);
+  expect(buildSearchQueries("NEAR( a * )", '""', "()")).toEqual(['"near"*']);
+  expect(buildSearchQueries("   ")).toEqual([]);
 });
