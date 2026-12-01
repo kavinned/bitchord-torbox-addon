@@ -1,5 +1,5 @@
 import { writeFile } from "node:fs/promises";
-import { extensionOf, isAudio, parseArtist, parseTitle } from "../src/tracks";
+import { extensionOf, isFlac, parseArtist, parseTitle } from "../src/tracks";
 
 const KEY = process.env.TORBOX_KEY;
 if (!KEY) {
@@ -36,7 +36,7 @@ while (true) {
     const artist = parseArtist(String(t.name ?? ""));
     for (const f of t.files ?? []) {
       const shortName = String(f.short_name ?? "");
-      if (!isAudio(shortName, f.mimetype)) continue;
+      if (!isFlac(shortName)) continue;
       files++;
       stmts.push(
         "INSERT INTO tracks(torrent_id,file_id,title,artist,album,size,format) " +

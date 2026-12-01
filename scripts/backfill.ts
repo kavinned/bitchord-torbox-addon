@@ -1,5 +1,6 @@
 /**
- * Duration backfill, run from a laptop rather than the Worker.
+ * FLAC metadata backfill (duration, sample_rate, bit_depth), run from a laptop
+ * rather than the Worker.
  *
  * Batches of 100: mint the links, fetch the FLAC headers 8 at a time, write the
  * UPDATEs, apply them, then read the count back before starting the next batch.
@@ -10,9 +11,12 @@
  * header fetches run 8 at a time. Both carry timeouts: 8-wide `Promise.all`
  * means one dead socket otherwise blocks the whole batch forever.
  *
- * Usage: bun scripts/backfill.ts <rows.json>
+ * Usage: bun scripts/backfill.ts <rows.json> [from] [take]
  */
-import { flacSeconds } from "../src/tracks";
+import { existsSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { parseFlacInfo, type FlacInfo } from "../src/tracks";
 
 const KEY = process.env.TORBOX_KEY;
 if (!KEY) throw new Error("TORBOX_KEY is not set");
@@ -20,9 +24,15 @@ if (!KEY) throw new Error("TORBOX_KEY is not set");
 const BATCH = 100;
 const MINT_GAP_MS = 250;
 const FETCH_WIDTH = 8;
+const ROOT = join(import.meta.dir, "..");
+const TMP_DIR = join(tmpdir(), "bitchord-backfill");
+mkdirSync(TMP_DIR, { recursive: true });
+const CONFIG_ARGS = existsSync(join(ROOT, "wrangler.local.toml"))
+  ? ["--config", "wrangler.local.toml"]
+  : [];
 
 type Row = { torrent_id: number; file_id: number };
-type Result = { row: Row; seconds: number | null; why: string };
+type Result = { row: Row; info: FlacInfo | null; why: string };
 
 const all = (await Bun.file(process.argv[2]).json()) as Row[];
 const from = Number(process.argv[3] ?? 0);
@@ -61,27 +71,31 @@ async function mint(row: Row): Promise<{ row: Row; link: string | null; why: str
   return { row, link: null, why: "mint 429-exhausted" };
 }
 
-async function secondsOf(m: { row: Row; link: string | null; why: string }): Promise<Result> {
-  if (!m.link) return { row: m.row, seconds: null, why: m.why };
+async function probeOf(m: { row: Row; link: string | null; why: string }): Promise<Result> {
+  if (!m.link) return { row: m.row, info: null, why: m.why };
   try {
     const res = await fetch(m.link, {
       headers: { Authorization: `Bearer ${KEY}`, Range: "bytes=0-8191" },
       signal: AbortSignal.timeout(15_000),
     });
-    if (!res.ok) return { row: m.row, seconds: null, why: `range ${res.status}` };
-    const seconds = flacSeconds(new Uint8Array(await res.arrayBuffer()));
-    return { row: m.row, seconds, why: seconds === null ? "not-flac" : "" };
+    if (!res.ok) return { row: m.row, info: null, why: `range ${res.status}` };
+    const info = parseFlacInfo(new Uint8Array(await res.arrayBuffer()));
+    return { row: m.row, info, why: info === null ? "not-flac" : "" };
   } catch (e) {
-    return { row: m.row, seconds: null, why: `fetch threw: ${(e as Error).message}` };
+    return { row: m.row, info: null, why: `fetch threw: ${(e as Error).message}` };
   }
 }
 
 /** Runs one wrangler call and returns its parsed payload (`meta` carries the counts). */
 async function d1(args: string[]): Promise<any> {
-  const proc = Bun.spawn(["cmd", "/c", "bunx", "wrangler", "d1", "execute", "bitchord-addon", "--remote", "--json", ...args], {
+  const cmd =
+    process.platform === "win32"
+      ? ["cmd", "/c", "bunx", "wrangler", "d1", "execute", "bitchord-addon", "--remote", "--json", ...CONFIG_ARGS, ...args]
+      : ["bunx", "wrangler", "d1", "execute", "bitchord-addon", "--remote", "--json", ...CONFIG_ARGS, ...args];
+  const proc = Bun.spawn(cmd, {
     stdout: "pipe",
     stderr: "ignore",
-    cwd: import.meta.dir + "/..",
+    cwd: ROOT,
   });
   const text = await new Response(proc.stdout).text();
   await proc.exited;
@@ -104,7 +118,7 @@ for (let start = 0; start < rows.length; start += BATCH) {
 
   const results: Result[] = [];
   for (let i = 0; i < minted.length; i += FETCH_WIDTH) {
-    results.push(...(await Promise.all(minted.slice(i, i + FETCH_WIDTH).map(secondsOf))));
+    results.push(...(await Promise.all(minted.slice(i, i + FETCH_WIDTH).map(probeOf))));
   }
 
   for (const r of results) {
@@ -113,24 +127,29 @@ for (let start = 0; start < rows.length; start += BATCH) {
   }
 
   const updates = results
-    .filter((r) => r.seconds !== null)
+    .filter((r): r is Result & { info: FlacInfo } => r.info !== null)
     .map(
-      (r) => `UPDATE tracks SET duration = ${r.seconds} WHERE torrent_id = ${r.row.torrent_id} AND file_id = ${r.row.file_id};`,
+      (r) =>
+        `UPDATE tracks SET duration = ${r.info.seconds}, sample_rate = ${r.info.sampleRate}, bit_depth = ${r.info.bitDepth} ` +
+        `WHERE torrent_id = ${r.row.torrent_id} AND file_id = ${r.row.file_id};`,
     );
 
   let applied = 0;
   if (updates.length > 0) {
-    const path = `/tmp/backfill/${String(batch).padStart(3, "0")}.sql`;
+    const path = join(TMP_DIR, `${String(batch).padStart(3, "0")}.sql`);
     await Bun.write(path, updates.join("\n") + "\n");
     applied = (await d1(["--file", path]))?.meta?.rows_written ?? 0;
   }
 
   const check = (
-    await d1(["--command", "SELECT SUM(duration IS NOT NULL) AS filled, SUM(duration > 7200) AS bogus FROM tracks"])
+    await d1([
+      "--command",
+      "SELECT SUM(duration IS NOT NULL) AS filled, SUM(sample_rate IS NOT NULL) AS formatted, SUM(duration > 7200) AS bogus FROM tracks",
+    ])
   ).results[0];
   console.log(
     `batch ${batch}: ${results.length} probed, ${updates.length} found, ${applied} applied, ` +
-      `filled=${check.filled}, bogus=${check.bogus}`,
+      `filled=${check.filled}, formatted=${check.formatted}, bogus=${check.bogus}`,
   );
 }
 
