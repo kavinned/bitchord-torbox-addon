@@ -12,7 +12,9 @@ CREATE TABLE IF NOT EXISTS tracks (
   -- unreachable files are not re-probed on every tick. The app refuses a
   -- mid-track swap without a duration: a candidate whose runtime differs by
   -- more than 2 s is not the same recording.
-  duration   INTEGER,
+  duration    INTEGER,
+  sample_rate INTEGER,
+  bit_depth   INTEGER,
   UNIQUE (torrent_id, file_id)
 );
 
